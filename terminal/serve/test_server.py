@@ -76,6 +76,7 @@ class VisionDecode(unittest.TestCase):
 class RecordingEngine(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_max_new = max_new
+        self.last_sampling = dict(sampling or {})
         yield from super().generate(ids, max_new, sampling, cancel, embeddings)
 
 
@@ -5886,6 +5887,83 @@ class NvmlPcieTraffic(unittest.TestCase):
 
     def test_it_is_read_again_once(self):
         self.assertEqual(self.reads(self.WRAPPED, self.WRAPPED, 2048), (None, 1))
+class AliasPresets(unittest.TestCase):
+    """The config's `alias_presets`: a model name presets a sampling key, unless the request sets it itself."""
+
+    def service(self, presets):
+        tok = ByteTokenizer()
+        engine = RecordingEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="base",
+                      sampling_defaults={"experimental_speed_projection": False})
+        svc.set_aliases(["base-uncensored", "base-plain"])
+        svc.set_alias_presets(presets)
+        return svc, engine
+
+    def test_alias_turns_it_on_and_default_stays_off(self):
+        svc, engine = self.service({"base-uncensored": {"experimental_speed_projection": True}})
+        for asked, want in ((None, False), ("base", False), ("base-plain", False), ("base-uncensored", True),
+                            ("something-else", False)):        # an unlisted name is served as before, not preset
+            with self.subTest(asked=asked):
+                body = {"messages": [{"role": "user", "content": "hi"}]}
+                if asked is not None:
+                    body["model"] = asked
+                list(svc.run(svc.tok.encode("hi", parse_special=True), False, [], 4, body, threading.Event()))
+                self.assertIs(engine.last_sampling["experimental_speed_projection"], want)
+
+    def test_request_wins_over_the_preset(self):
+        svc, engine = self.service({"base-uncensored": {"experimental_speed_projection": True}})
+        body = {"model": "base-uncensored", "experimental_speed_projection": False,
+                "messages": [{"role": "user", "content": "hi"}]}
+        list(svc.run(svc.tok.encode("hi", parse_special=True), False, [], 4, body, threading.Event()))
+        self.assertIs(engine.last_sampling["experimental_speed_projection"], False)
+
+    def test_set_alias_presets(self):
+        svc, _ = self.service(None)
+        self.assertEqual(svc.alias_presets, {})
+        svc.set_alias_presets({" base-uncensored ": {"experimental_speed_projection": True}})
+        self.assertEqual(svc.alias_presets, {"base-uncensored": {"experimental_speed_projection": True}})
+        for bad in ({"a": 1}, {"a": {"bogus": True}}, {"a": {"experimental_speed_projection": "yes"}}, {"": {}}, 3):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                svc.set_alias_presets(bad)
+
+    def test_models_lists_the_alias(self):
+        svc, _ = self.service({"base-uncensored": {"experimental_speed_projection": True}})
+        httpd = serve(svc, port=0)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=30) as r:
+                data = json.loads(r.read())["data"]
+            self.assertEqual([m["id"] for m in data], ["base", "base-uncensored", "base-plain"])
+            self.assertEqual(data[1]["alias_of"], "base")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+    def test_models_lists_a_description_per_name(self):
+        svc, _ = self.service({"base-uncensored": {"experimental_speed_projection": True}})
+        svc.set_aliases(["base-plain", "base-uncensored"])
+        svc.set_model_descriptions({"base": "the stock model", "base-uncensored": "the same weights, unlocked"})
+        httpd = serve(svc, port=0)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=30) as r:
+                data = json.loads(r.read())["data"]
+            self.assertEqual([m["id"] for m in data], ["base", "base-plain", "base-uncensored"])
+            self.assertEqual(data[0]["description"], "the stock model")
+            self.assertNotIn("description", data[1])        # no sentence for it, and none inherited
+            self.assertEqual(data[2]["description"], "the same weights, unlocked")
+            self.assertNotIn("aliases", data[2])            # an alias does not repeat the whole list
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_set_model_descriptions(self):
+        svc, _ = self.service(None)
+        self.assertEqual(svc.model_descriptions, {})
+        svc.set_model_descriptions({" base ": " a sentence "})
+        self.assertEqual(svc.model_descriptions, {"base": "a sentence"})
+        for bad in ({"a": 3}, {"": "x"}, {"a": " "}, 3):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                svc.set_model_descriptions(bad)
 
 
 class AmdTelemetry(unittest.TestCase):

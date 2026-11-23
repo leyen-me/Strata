@@ -39,6 +39,12 @@ td.log
 /terminal/mtp/
 /mtp/
 /terminal/run-*.bat
+# local model download folder (strata launch --data-dir)
+/Strata-data/
+# engine downloads unpacked beside the checkout
+/engine-feed/
+# local start/stop helper (machine-specific paths)
+/strata-serve.sh
 /run-*.bat
 /terminal/run-*.sh
 /run-*.sh
