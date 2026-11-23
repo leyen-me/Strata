@@ -3317,6 +3317,35 @@ class StrataEngine:
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
+def vision_encode_error(line: str, log=None, since: int = 0, code: int | None = None) -> str:
+    """The 400's message when the reader answered an ENC with something other than OK.  An "ERR ..." answer is the
+    reader's own words and is kept as it was.  Otherwise the reader said nothing it could answer with - it aborted
+    (a CUDA out-of-memory in the middle of a picture, a crash) - and the reason is only in its stderr: the tail of
+    that log, the card's room when the lines say it, and the exit status now come with the message.
+    `log`: the reader's stderr file; `since`: the file's size when this start began (a log several starts share)."""
+    if line.startswith("ERR"):
+        return "the image could not be read: " + line[4:].strip()
+    text = "the image could not be read: the vision encoder stopped"
+    tail = vision_log_tail(log, since=since)
+    lines = [x.strip() for x in tail.splitlines() if x.strip()]
+    room = reader_room.find((line + chr(10) + tail).splitlines())
+    if room:                                           # the card filled up while this picture was read: ggml aborts, so the reader cannot say so itself
+        asked = (f" (it asked for {room.need_mib:.0f} MiB" + (f" on its card {room.device}" if room.device is not None else "") + ")") if room.need_mib else ""
+        evidence = (next((x for x in reversed(lines) if "memory" in x.lower()), None) or "out of memory")
+        return ("the picture reader ran out of graphics memory while reading this picture" + asked +
+                ". Close the other programs that use the card, or read pictures on the processor (--vision cpu). "
+                "From the encoder: " + evidence[:300])
+    extra = []
+    if code is not None:
+        words = engine_exit_words(code)
+        if words:
+            extra.append(words)
+    shown = lines[-3:]
+    if shown:
+        extra.append("last lines of its log: " + " | ".join(x[:200] for x in shown))
+    return text + (" (" + "; ".join(extra) + ")" if extra else "")
+
+
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
     """Free memory of one card in MiB, from the backend's reader (NVML, the amdgpu files; an integrated Intel GPU: what the system can still give
     it, #6448) through telemetry.free_vram_mib; None when it cannot be read (nothing is refused for that)."""
@@ -3371,6 +3400,7 @@ class Vision:
         self.reader = None                              # "own" (Strata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
         self.proc = None
         self.stopped = True
+        self.log_since = 0                              # the log's size when this start began: an encode's error reads only what it wrote
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
@@ -3514,6 +3544,7 @@ class Vision:
         self._ensure_dir()
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
+        self.log_since = since                             # an encode that dies reads only this start's lines
         self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
                           env=env, cwd=self.dir)
@@ -3805,8 +3836,9 @@ class Vision:
             finally:                                                   # #352: also when the encoder's pipe is gone
                 img.unlink(missing_ok=True)
             if not line.startswith("OK"):
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
+                code = self.proc.poll() if hasattr(self.proc, "poll") else None   # a reader that died by itself has its status already
+                raise ValueError(vision_encode_error(line, self.spawn[1] if getattr(self, "spawn", None) else None,
+                                                     since=getattr(self, "log_since", 0), code=code))
             self.cache[key] = (out, int(line.split()[1]))
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
