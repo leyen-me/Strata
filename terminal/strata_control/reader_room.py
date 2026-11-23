@@ -8,6 +8,13 @@ print an answer of its own.  Its lines end up in the engine log (its stderr is t
     alloc_tensor_range: failed to allocate CUDA0 buffer of size 907524736
     ggml-backend.cpp:188: GGML_ASSERT(buffer) failed
 
+A build with ggml's virtual-memory allocator (the default on CUDA 12.4+ and HIP) says it differently, and ggml aborts just
+the same:
+
+    CUDA error: out of memory
+      current device: 0, in function alloc at /data/split-pkg/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu:588
+      cuMemCreate(&handle, reserve_size, &prop, 0)
+
 `find` reads them (card number inside the reader's own numbering, and how much it asked for); the two sentences below are what the person reads, in the
 Terminal's launch summary (the reader moved to the processor) and in the error (the launch ended because of it).  One wording for the server and the
 Terminal.  Pure functions, no I/O.
@@ -20,6 +27,11 @@ from dataclasses import dataclass
 _ALLOC = re.compile(r"allocating (\d+(?:\.\d+)?) MiB on device (\d+): (?:cuda|hip)Malloc failed: out of memory", re.I)
 _BUFFER = re.compile(r"failed to allocate (?:CUDA|ROCm|HIP|MUSA)(\d+) buffer of size (\d+)", re.I)
 _GENERIC = re.compile(r"(?:cuda|hip)Malloc failed: out of memory", re.I)
+# llama.cpp built with ggml's virtual-memory allocator (the default on CUDA 12.4+ and HIP) does not print the cudaMalloc
+# line: ggml's own allocation fails in cuMemCreate/hipMemCreate and the runtime says "CUDA error: out of memory".  A card
+# that another program filled is the same event, and used to be missed (a picture read then ended a launch with "the
+# vision encoder stopped" and nothing more).
+_VMM = re.compile(r"^\s*(?:cuda|hip|rocm|musa)\s+error:\s*out of memory|cuMemCreate|hipMemCreate|hipErrorOutOfMemory", re.I)
 
 
 #: What the GPU picture reader takes from the card in all, at the default image limit of 1,024 tokens: 1,342 MiB measured on an RTX A6000 and an R9700, 1,536 the
@@ -68,7 +80,7 @@ def find(text_or_lines) -> NoRoom | None:
         if m:
             buffer = NoRoom(int(m.group(1)), int(m.group(2)) / 1048576.0)
             continue
-        if _GENERIC.search(line):
+        if _GENERIC.search(line) or _VMM.search(line):
             generic = True
     return alloc or buffer or (NoRoom() if generic else None)
 

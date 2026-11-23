@@ -17,6 +17,11 @@ ASSERT = "/data/split-pkg/llama.cpp/ggml/src/ggml-backend.cpp:188: GGML_ASSERT(b
 GDB = ["[New LWP 477206]", "❌️ Couldn't get registers: No such process.", "Python Exception <class 'gdb.error'>: Couldn't get registers: No such process."]
 MAC = ["WARNING: Using native backtrace. Set GGML_BACKTRACE_LLDB for more info.", "3   strata-vision   0x0000000102a4c9b8 ggml_abort + 132",
        "4   strata-vision   0x0000000102a2f1c0 ggml_backend_alloc_ctx_tensors_from_buft + 220"]
+VMM = ["strata-vision: warmed up at 1024 image tokens in 0.4 s",
+       "CUDA error: out of memory",
+       "  current device: 0, in function alloc at /data/split-pkg/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu:588",
+       "  cuMemCreate(&handle, reserve_size, &prop, 0)",
+       "/data/split-pkg/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu:108: CUDA error"]
 
 
 class Find(unittest.TestCase):
@@ -39,6 +44,16 @@ class Find(unittest.TestCase):
     def test_a_plain_out_of_memory_without_numbers_is_still_found(self):
         room = reader_room.find(["CUDA error: cudaMalloc failed: out of memory"])
         self.assertEqual((room.device, room.need_mib), (None, None))
+
+    def test_ggmls_virtual_memory_allocator_says_it_another_way(self):
+        """llama.cpp's default on CUDA 12.4+ and HIP: cuMemCreate fails, there is no cudaMalloc line and no size to read."""
+        room = reader_room.find(VMM)
+        self.assertIsNotNone(room)
+        self.assertEqual((room.device, room.need_mib), (None, None))
+
+    def test_the_engines_own_out_of_memory_is_not_the_readers(self):
+        """A line the engine prefixes with its own name is not the reader's card filling up."""
+        self.assertIsNone(reader_room.find(["strata generate: CUDA error: out of memory"]))
 
     def test_the_last_failed_allocation_is_the_one_reported(self):
         later = "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 12.00 MiB on device 1: cudaMalloc failed: out of memory"
@@ -183,6 +198,13 @@ class LaunchSaysIt(unittest.TestCase):
     def test_a_reader_on_its_own_card_names_that_card(self):
         text, _, _ = self.explain([ALLOC, ASSERT], cfg={"gpu": [0, 1], "vision": {"cuda_device": 1}})
         self.assertIn("graphics card 1 has no room", text)
+
+    def test_a_virtual_memory_allocation_failure_is_a_full_card_too(self):
+        text, nxt, _ = self.explain(VMM)
+        self.assertIn("The picture reader could not start", text)
+        self.assertIn("has no room for it", text)
+        self.assertIn("1.5 GB", text)                     # the reader's known need, as there is no figure in the lines
+        self.assertTrue(nxt.startswith(self.STEP), nxt)
 
     def test_without_a_number_it_says_the_card(self):
         for cfg in (None, {"gpu": [2, 3], "gpu_order": "as_given"}):
